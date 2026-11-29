@@ -93,3 +93,32 @@ CREATE TABLE IF NOT EXISTS turns (
     answer jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE workspace ADD COLUMN IF NOT EXISTS services jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE revisions ADD COLUMN IF NOT EXISTS processing jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE revisions ADD COLUMN IF NOT EXISTS ocr_cache jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS trigger_kind text NOT NULL DEFAULT '';
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS origin text NOT NULL DEFAULT 'upload';
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS delivery_key text UNIQUE;
+CREATE TABLE IF NOT EXISTS maintenance_clock (
+    id integer PRIMARY KEY CHECK(id=1),
+    next_check timestamptz NOT NULL DEFAULT now(),
+    last_check jsonb NOT NULL DEFAULT '{}'
+);
+INSERT INTO maintenance_clock(id) VALUES(1) ON CONFLICT DO NOTHING;
+ALTER TABLE maintenance_clock ADD COLUMN IF NOT EXISTS checked_at timestamptz;
+CREATE TABLE IF NOT EXISTS ontology_suggestions (
+    document_id text PRIMARY KEY REFERENCES documents,
+    revision_id text NOT NULL REFERENCES revisions,
+    base_version integer NOT NULL REFERENCES ontology,
+    basis text NOT NULL,
+    instruction text NOT NULL,
+    proposal jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS event_cascades (
+    evidence_key text PRIMARY KEY,
+    event_type text NOT NULL,
+    event_subject text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);

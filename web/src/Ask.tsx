@@ -10,6 +10,7 @@ function Reply({ answer, read }: { answer: Answer; read: (r: Ref) => void }) {
         {
           (
             {
+              maintenance: "维护陈述已提交",
               model: "模型回答",
               ledger: "已采用事实",
               graph: "知识图谱 · 关系路径",
@@ -19,6 +20,30 @@ function Reply({ answer, read }: { answer: Answer; read: (r: Ref) => void }) {
           )[answer.mode]
         }
       </small>
+      {!!answer.steps?.length && (
+        <details>
+          <summary>查看处理过程</summary>
+          {answer.steps.map((s, i) => (
+            <small key={i}>
+              {
+                (
+                  {
+                    query_planner: "问题规划",
+                    search_files: "原文检索",
+                    lookup_records: "事实账本",
+                    query_graph: "图谱查询",
+                    read_chapters: "PageIndex 深读",
+                    answer: "回答生成",
+                    propose_facts: "提交事实候选",
+                  } as Record<string, string>
+                )[s.tool]
+              }
+              {s.model ? " · " + s.model : " · " + s.count + " 项"}
+            </small>
+          ))}
+        </details>
+      )}
+      {answer.mode === "maintenance" && <a href="#/facts">打开事实账本</a>}
       <div className="answer-text">{answer.text}</div>
       {answer.citations.length > 0 && (
         <div className="citations">
@@ -44,6 +69,7 @@ export function Ask({ read }: { read: (r: Ref) => void }) {
   const turns = useResource<Turn[]>(id ? "/conversations/" + id : null, tick);
   const [pending, setPending] = useState("");
   const [deep, setDeep] = useState(false);
+  const [maintain, setMaintain] = useState(false);
   const settings = useResource<SettingsData>("/settings");
   const [historyOpen, setHistoryOpen] = useState(false),
     [graphPaths, setGraphPaths] = useState(false);
@@ -137,6 +163,7 @@ export function Ask({ read }: { read: (r: Ref) => void }) {
                   conversation_id: id || null,
                   deep: deep && !graphPaths,
                   graph_paths: graphPaths,
+                  maintain,
                 });
                 setId(next.conversation_id);
                 setTick((t) => t + 1);
@@ -163,14 +190,18 @@ export function Ask({ read }: { read: (r: Ref) => void }) {
               <label className="query-mode">
                 检索方式
                 <select
-                  value={graphPaths ? "graph" : "all"}
-                  onChange={(e) => setGraphPaths(e.target.value === "graph")}
+                  value={maintain ? "maintain" : graphPaths ? "graph" : "all"}
+                  onChange={(e) => {
+                    setGraphPaths(e.target.value === "graph");
+                    setMaintain(e.target.value === "maintain");
+                  }}
                 >
                   <option value="all">综合问答</option>
                   <option value="graph">图谱路径</option>
+                  <option value="maintain">记录陈述并提取事实</option>
                 </select>
               </label>
-              {!graphPaths && settings.data?.model && (
+              {!graphPaths && !maintain && settings.data?.model && (
                 <label className="check">
                   <input type="checkbox" checked={deep} onChange={(e) => setDeep(e.target.checked)} />
                   同时沿原文目录深读

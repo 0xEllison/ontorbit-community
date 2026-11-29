@@ -10,7 +10,7 @@ INGESTION_MAX_TEXT = 6_000_000
 WINDOW_PAGES = 150
 
 
-def pdf_pages(path, *, max_pages=MAX_PAGES, max_text=300000):
+def pdf_pages(path, *, max_pages=MAX_PAGES, max_text=300000, allow_empty=False):
     import pypdfium2 as pdfium
 
     max_pages = min(max_pages, INGESTION_MAX_PAGES)
@@ -34,7 +34,7 @@ def pdf_pages(path, *, max_pages=MAX_PAGES, max_text=300000):
             finally:
                 text.close()
                 page.close()
-    if not any(p["markdown"].strip() for p in result):
+    if not allow_empty and not any(p["markdown"].strip() for p in result):
         raise DomainError("directed_no_text", "阅读PDF没有可用文字，仍待OCR；未发送模型请求", 422)
     return result
 

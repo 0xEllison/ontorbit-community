@@ -1,5 +1,13 @@
 name: ontorbit-community
 services:
+  ocr:
+    build: ./services/ocr
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
   keys:
     image: postgres:16-alpine
     entrypoint: ["/bin/sh", "-ec"]
@@ -73,6 +81,8 @@ services:
       - backend_keys:/keys:ro
       - pg_socket:/var/run/postgresql
     depends_on:
+      ocr:
+        condition: service_healthy
       neo4j:
         condition: service_healthy
       s3:

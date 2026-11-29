@@ -42,6 +42,7 @@ export function Facts({ read }: { read: (r: Ref) => void }) {
           <p>核对候选的原文依据，决定哪些记录代表当前值。</p>
         </div>
       </header>
+      <MaintenancePanel refresh={() => setTick((t) => t + 1)} />
       <div className="tabs">
         {[
           ["candidate", "待核对"],
@@ -121,16 +122,111 @@ export function Facts({ read }: { read: (r: Ref) => void }) {
             <button disabled={busy || !preview.data} onClick={() => decide("reject")}>
               忽略候选
             </button>
-            <button
-              className="primary"
-              disabled={busy || !preview.data}
-              onClick={() => decide("accept")}
-            >
+            <button className="primary" disabled={busy || !preview.data} onClick={() => decide("accept")}>
               确认采用
             </button>
           </div>
         </Dialog>
       )}
     </>
+  );
+}
+
+type Inspection = {
+  gaps: { subject: string; field: string }[];
+  rules: { subject: string; rule: string; outcome: string }[];
+  past_dates: { subject: string; field: string; value: string }[];
+  queued: number;
+};
+const outcomes: Record<string, string> = {
+  passed: "通过",
+  failed: "不满足",
+  unknown: "缺少已采用事实",
+  manual_review: "待人工核对",
+};
+function MaintenancePanel({ refresh }: { refresh: () => void }) {
+  const [kind, setKind] = useState("inspection"),
+    [text, setText] = useState(""),
+    [error, setError] = useState(""),
+    [note, setNote] = useState(""),
+    [busy, setBusy] = useState(false),
+    [report, setReport] = useState<Inspection>();
+  const clock = useResource<{ last_check: Partial<Inspection> }>("/maintenance", 0, 10000);
+  return (
+    <details className="settings-block">
+      <summary>事实维护与巡检</summary>
+      <form
+        className="stack"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setBusy(true);
+          setError("");
+          setNote("");
+          setReport(undefined);
+          try {
+            if (kind === "business_event") {
+              await api("/maintenance/triggers", "POST", { kind, text });
+              setNote("已保存事件原文，候选将在处理完成后出现。");
+              setText("");
+            } else {
+              setReport(await api<Inspection>("/maintenance/triggers", "POST", { kind }));
+            }
+            refresh();
+          } catch (e) {
+            setError((e as Error).message);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <label>
+          维护方式
+          <select value={kind} onChange={(e) => setKind(e.target.value)}>
+            <option value="inspection">检查规则、日期和缺失字段</option>
+            <option value="gap_fill">从资料补查缺失字段</option>
+            <option value="business_event">根据业务事件生成候选</option>
+          </select>
+        </label>
+        {kind === "business_event" && (
+          <label>
+            事件原文
+            <textarea value={text} required maxLength={12000} onChange={(e) => setText(e.target.value)} />
+          </label>
+        )}
+        <div className="actions">
+          <button disabled={busy}>{busy ? "处理中…" : "执行维护"}</button>
+          <small role="status">{note}</small>
+        </div>
+        <ErrorLine text={error} />
+      </form>
+      {(report || clock.data?.last_check?.rules) &&
+        (() => {
+          const r = report || (clock.data!.last_check as Inspection);
+          return (
+            <section>
+              <h3>{report ? "本次巡检" : "最近一次定时巡检"}</h3>
+              <p>
+                {r.rules.length} 项规则 · {r.gaps.length} 项缺失字段 · {r.past_dates.length} 项已过计划日期 ·{" "}
+                {r.queued} 份资料进入补证
+              </p>
+              {r.rules.map((v) => (
+                <p key={v.subject + v.rule}>
+                  {v.subject} · {v.rule} · {outcomes[v.outcome]}
+                </p>
+              ))}
+              {r.gaps.map((v) => (
+                <p key={v.subject + v.field}>
+                  {v.subject} · {v.field}待补证
+                </p>
+              ))}
+              {r.past_dates.map((v) => (
+                <p key={v.subject + v.field}>
+                  {v.subject} · {v.field} · {v.value}
+                </p>
+              ))}
+            </section>
+          );
+        })()}
+    </details>
   );
 }

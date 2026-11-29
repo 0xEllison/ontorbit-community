@@ -1,11 +1,6 @@
 import { useEffect, useState } from "react";
 
-export async function api<T>(
-  path: string,
-  method = "GET",
-  body?: unknown,
-  signal?: AbortSignal,
-): Promise<T> {
+export async function api<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
   const form = body instanceof FormData;
   const response = await fetch("/api" + path, {
     method,
@@ -50,6 +45,10 @@ export type Doc = {
   latest: string;
   number: number;
   active_number: number | null;
+  index_status: string;
+  facts_status: string | null;
+  fact_count: number;
+  processing: { stage?: string; ocr_pages?: number; vectors?: number; directory_model?: string };
   filename: string;
   size: number;
   passages: number;
@@ -166,13 +165,29 @@ export type Cite = {
   quote: string;
   record?: string;
 };
-export type Answer = { text: string; mode: string; citations: Cite[] };
+export type Answer = {
+  text: string;
+  mode: string;
+  citations: Cite[];
+  steps?: { tool: string; count?: number; model?: string }[];
+};
+export type Channel = { base_url: string; model: string; has_key: boolean };
 export type Turn = { question: string; answer: Answer };
 export type SettingsData = {
   base_url: string;
   model: string;
   has_key: boolean;
   auto_extract: boolean;
+  embedding: Channel & { dimensions: number | null };
+  ocr: { protocol: string; base_url: string; has_key: boolean };
+  routes: Record<string, Channel>;
+  maintenance: {
+    auto_on_reversion: boolean;
+    event_cascade_enabled: boolean;
+    auto_fill_gaps: boolean;
+    schedule_enabled: boolean;
+    schedule_interval_seconds: number;
+  };
 };
 export type Job = {
   id: number;
@@ -193,6 +208,8 @@ export const statusNames: Record<string, string> = {
   running: "处理中",
   done: "已就绪",
   failed: "处理失败",
+  partial: "部分完成",
+  needs_ontology: "待匹配本体",
   candidate: "待核对",
   accepted: "已采用",
   rejected: "已忽略",

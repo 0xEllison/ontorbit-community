@@ -1,8 +1,8 @@
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-import threading
 from typing import Annotated, Literal
-from urllib.parse import urlsplit, quote
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, File, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -11,13 +11,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import answers, facts, graph, model_service, ontology
+from . import answers, facts, graph, maintenance, model_service, ontology
 from .contracts.common import Contract
 from .contracts.model import ModelDefinition
-from .db import connect, current_model, data_dir, initialize, queue, uid, workspace
+from .db import connect, current_model, data_dir, initialize, queue, workspace
 from .errors import DomainError
-from .knowledge import library, objects, search
-from .worker import retire_evidence, worker
+from .knowledge import library, objects, ocr, search, vectors
+from .worker import worker
 
 
 @asynccontextmanager
@@ -100,22 +100,81 @@ def update_settings(form: model_service.Settings):
     with connect() as db:
         old = workspace(db, lock=True)
         new = model_service.save(db, old, form)
-        if new["auto_extract"]:
-            version = current_model(db)["version"]
-            if not old["auto_extract"] or (old["model"], old["base_url"]) != (
-                new["model"],
-                new["base_url"],
-            ):
-                ontology.queue_current(db, version)
-            elif new["secret"] != old["secret"]:
-                interrupted = db.execute(
-                    """SELECT j.revision_id FROM jobs j JOIN documents d ON d.active=j.revision_id
-                    WHERE NOT d.archived AND j.kind='facts' AND j.version=%s AND j.status IN ('failed','running')""",
-                    (version,),
-                ).fetchall()
-                for job in interrupted:
-                    queue(db, job["revision_id"], "facts", version)
+        services_changed = any(
+            model_service.route(old, stage) != model_service.route(new, stage)
+            for stage in ("embedding", "pageindex_index")
+        )
+        ocr_changed = (
+            old["services"].get("ocr") or {"protocol": "bundled", "base_url": "", "secret": ""}
+        ) != new["services"].get("ocr", {"protocol": "bundled", "base_url": "", "secret": ""})
+        if services_changed or ocr_changed:
+            for doc in db.execute("SELECT latest FROM documents WHERE NOT archived AND latest IS NOT NULL"):
+                queue(db, doc["latest"], "index", trigger="settings_changed")
+        if new["auto_extract"] and (
+            not old["auto_extract"]
+            or model_service.route(old, "ontology_fact_extraction")
+            != model_service.route(new, "ontology_fact_extraction")
+        ):
+            maintenance.trigger(db, "settings_changed")
         return model_service.public(new)
+
+
+@app.post("/api/settings/test/{stage}")
+def test_service(stage: Literal["chat", "embedding", "ocr"]):
+    import httpx
+
+    with connect() as db:
+        settings = workspace(db)
+    if stage == "embedding":
+        data = vectors.encode(settings, ["Ontorbit 服务检查"])
+        return {"detail": f"已取得 {len(data[0])} 维真实向量"}
+    if stage == "ocr":
+        protocol, base, headers = ocr.service(settings)
+        try:
+            with httpx.Client(timeout=12, trust_env=False, headers=headers) as client:
+                response = client.get(base + ("/health" if protocol == "bundled" else "/v1/health"))
+                response.raise_for_status()
+                result = response.json()
+                healthy = (
+                    result.get("engine") == "tesseract"
+                    if protocol == "bundled"
+                    else result.get("status") == "healthy"
+                )
+                if not healthy:
+                    raise ValueError
+        except (httpx.HTTPError, ValueError):
+            raise DomainError("ocr_offline", "OCR 健康检查失败，请检查地址和凭据。", 502) from None
+        return {"detail": f"{protocol} 服务健康；上传扫描件后会显示实际识别页数"}
+    result = model_service.complete(settings, '请输出 {"ready":true}', "测试", stage="answer")
+    if result.get("ready") is not True:
+        raise DomainError("invalid_model_reply", "模型未返回预期的测试结果。", 502)
+    return {"detail": "对话模型已返回有效回复"}
+
+
+class TriggerInput(Contract):
+    kind: Literal["dialogue", "business_event", "webhook", "gap_fill", "inspection"]
+    text: str = Field(default="", max_length=12000)
+    delivery_key: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+@app.post("/api/maintenance/triggers")
+def trigger_maintenance(form: TriggerInput):
+    with connect() as db:
+        if form.kind in {"gap_fill", "inspection"}:
+            if form.kind == "gap_fill" and not maintenance.options(workspace(db))["auto_fill_gaps"]:
+                raise DomainError("gap_fill_disabled", "缺项补证已关闭。", 409)
+            return maintenance.inspect(db, fill=form.kind == "gap_fill")
+        if not form.text.strip() or (form.kind == "webhook" and not form.delivery_key):
+            raise DomainError("trigger_input", "需提供原文陈述，Webhook 还需提供稳定的投递编号。", 422)
+        return maintenance.statement(db, form.kind, form.text, form.delivery_key)
+
+
+@app.get("/api/maintenance")
+def maintenance_status():
+    with connect() as db:
+        return db.execute(
+            "SELECT last_check,next_check,checked_at FROM maintenance_clock WHERE id=1"
+        ).fetchone()
 
 
 @app.get("/api/ontology")
@@ -142,6 +201,12 @@ def validate_definition(form: ModelDefinition):
     return form.model_dump(mode="json", exclude_defaults=True)
 
 
+@app.post("/api/ontology/suggestions/lookup")
+def lookup_suggestion(form: ontology.ReferenceDraft):
+    with connect() as db:
+        return ontology.suggestion(db, form)
+
+
 @app.post("/api/ontology/assist")
 def design_ontology(form: ontology.Assistant):
     return ontology.assist(form)
@@ -150,41 +215,55 @@ def design_ontology(form: ontology.Assistant):
 @app.get("/api/documents")
 def documents():
     with connect() as db:
-        return db.execute("""SELECT d.id,d.name,d.active,d.latest,r.number,r.filename,r.size,r.created_at,
-                       (SELECT number FROM revisions WHERE id=d.active) AS active_number,
-                       j.status,j.detail,(SELECT count(*) FROM passages p WHERE p.revision_id=d.active) AS passages
-                FROM documents d JOIN revisions r ON r.id=d.latest JOIN jobs j ON j.revision_id=r.id AND j.kind='index'
-                WHERE NOT d.archived ORDER BY r.created_at DESC""").fetchall()
+        settings = workspace(db)
+        rows = db.execute("""SELECT d.id,d.name,d.active,d.latest,r.number,r.filename,r.size,r.created_at,r.processing,
+               (SELECT number FROM revisions WHERE id=d.active) AS active_number,
+               j.status AS index_status,j.detail AS index_detail,f.status AS facts_status,f.detail AS facts_detail,
+               (SELECT count(*) FROM passages p WHERE p.revision_id=d.active) AS passages,
+               (SELECT count(*) FROM facts x JOIN passages p ON x.unit_id=p.id WHERE p.revision_id=r.id
+                   AND x.status IN ('candidate','accepted')) AS fact_count
+            FROM documents d JOIN revisions r ON r.id=d.latest JOIN jobs j ON j.revision_id=r.id AND j.kind='index'
+            LEFT JOIN jobs f ON f.revision_id=r.id AND f.kind='facts' AND f.version=(SELECT max(version) FROM ontology)
+            WHERE NOT d.archived ORDER BY r.created_at DESC""").fetchall()
+        for row in rows:
+            status, detail = row["index_status"], row["index_detail"]
+            if status == "done":
+                status, detail = (
+                    row["facts_status"] or "partial",
+                    row["facts_detail"]
+                    or {
+                        "queued": "已索引，等待事实抽取",
+                        "running": "正在按已发布本体核对原文并抽取候选",
+                    }.get(row["facts_status"], "事实自动抽取未运行"),
+                )
+                if status == "done" and detail in {"已跳过旧任务", "资料、本体或设置已更新"}:
+                    status = "partial"
+                if status == "done":
+                    gaps = []
+                    if not row["processing"].get("vectors") or row["processing"].get(
+                        "vector_profile"
+                    ) != vectors.profile(settings):
+                        gaps.append("嵌入索引")
+                    if not model_service.route(settings, "ontology_fact_extraction")["model"]:
+                        gaps.append("AI 事实抽取")
+                    if gaps:
+                        status, detail = "partial", "尚未完成" + "、".join(gaps) + "。可在设置中配置服务。"
+                    elif not row["fact_count"]:
+                        status, detail = "needs_ontology", detail + "。可据此资料构建或调整本体。"
+            row.update(status=status, detail=detail)
+            row["processing"].pop("directory_route", None)
+        return rows
 
 
 def upload(file, document=None):
     name = Path((file.filename or "").replace("\\", "/")).name.strip()
     if not name or len(name) > 250 or Path(name).suffix.lower() not in library.FORMATS:
-        raise DomainError("unsupported", "请选择 PDF、DOCX、Markdown 或 TXT 文件。", 415)
+        raise DomainError("unsupported", "请选择 PDF、DOCX、Markdown、TXT、PNG 或 JPEG 文件。", 415)
     content = file.file.read(library.UPLOAD_LIMIT + 1)
     if not content or len(content) > library.UPLOAD_LIMIT:
         raise DomainError("size", "文件须为 1 字节到 24 MiB。", 413)
     with connect() as db:
-        workspace(db, lock=True)
-        if document:
-            existing = db.execute(
-                "SELECT id FROM documents WHERE id=%s AND NOT archived FOR UPDATE", (document,)
-            ).fetchone()
-            if not existing:
-                raise DomainError("missing_doc", "资料不存在或已归档。", 404)
-        else:
-            document = uid()
-            db.execute("INSERT INTO documents(id,name) VALUES (%s,%s)", (document, name))
-        revision = uid()
-        key = objects.put("originals", revision, content, "application/octet-stream")
-        db.execute(
-            """INSERT INTO revisions(id,document_id,number,filename,object_key,size)
-                     SELECT %s,%s,COALESCE(max(number),0)+1,%s,%s,%s FROM revisions WHERE document_id=%s""",
-            (revision, document, name, key, len(content), document),
-        )
-        db.execute("UPDATE documents SET latest=%s WHERE id=%s", (revision, document))
-        queue(db, revision, "index")
-    return {"id": document, "revision_id": revision, "status": "queued"}
+        return maintenance.ingest(db, name, content, document=document)
 
 
 @app.post("/api/documents", status_code=202)
@@ -216,7 +295,7 @@ def reindex(document: str):
         ).fetchone()
         if not doc:
             raise DomainError("missing_doc", "资料不存在或已归档。", 404)
-        queue(db, doc["latest"], "index")
+        queue(db, doc["latest"], "index", trigger="reindex")
         return {"revision_id": doc["latest"], "status": "queued"}
 
 
@@ -230,7 +309,7 @@ def archive_document(document: str):
         if not doc:
             raise DomainError("missing_doc", "资料不存在或已归档。", 404)
         if doc["active"]:
-            retire_evidence(db, doc["active"])
+            maintenance.trigger(db, "withdrawal", doc["active"])
         return {"archived": True}
 
 
@@ -344,11 +423,14 @@ class Question(Contract):
     conversation_id: str | None = None
     deep: bool = False
     graph_paths: bool = False
+    maintain: bool = False
 
 
 @app.post("/api/ask")
 def ask(form: Question):
-    return answers.ask(form.question.strip(), form.conversation_id, form.deep, form.graph_paths)
+    return answers.ask(
+        form.question.strip(), form.conversation_id, form.deep, form.graph_paths, form.maintain
+    )
 
 
 @app.get("/api/graph/entities")

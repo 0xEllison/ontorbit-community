@@ -21,7 +21,7 @@ const pages = [
   { id: "settings", name: "设置", icon: Settings2 },
 ];
 function route() {
-  const key = location.hash.slice(2);
+  const key = location.hash.slice(2).split("?")[0];
   return pages.some((p) => p.id === key) ? key : "library";
 }
 function Workbench() {
@@ -55,7 +55,7 @@ function Workbench() {
         <div className="edition">Community</div>
       </aside>
       <main className={page === "ask" ? "workarea ask-area" : "workarea"}>
-        {page === "library" && <Library read={setReading} />} {page === "ontology" && <Ontology />}{" "}
+        {page === "library" && <Library read={setReading} />} {page === "ontology" && <Ontology read={setReading} />}{" "}
         {page === "graph" && <Graph read={setReading} />}
         {page === "facts" && <Facts read={setReading} />}
         {page === "ask" && <Ask read={setReading} />} {page === "settings" && <Settings />}

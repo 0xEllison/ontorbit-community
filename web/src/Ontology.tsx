@@ -21,6 +21,8 @@ import {
   type Doc,
   type ObjectType,
   type Relation,
+  type Ref,
+  type Source,
   type Snapshot,
 } from "./api";
 import { CanvasTools, diagramAria, semanticEdgeTypes, type OntologyEdge } from "./OntologyCanvas";
@@ -86,7 +88,8 @@ const emptyRel = (d: Definition, from?: string, to?: string): Relation => ({
   cardinality: "many_many",
 });
 
-export function Ontology() {
+type OpenSource = (ref: Ref) => void;
+export function Ontology({ read }: { read: OpenSource }) {
   const first = useResource<Snapshot>("/ontology");
   if (!first.data)
     return (
@@ -95,10 +98,10 @@ export function Ontology() {
         <ErrorLine text={first.error} />
       </>
     );
-  return <EditorPage initial={first.data} />;
+  return <EditorPage initial={first.data} read={read} />;
 }
 
-function EditorPage({ initial }: { initial: Snapshot }) {
+function EditorPage({ initial, read }: { initial: Snapshot; read: OpenSource }) {
   const [tab, setTab] = useState<"对象与关系" | BehaviorTab>("对象与关系");
   const [saved, setSaved] = useState(initial);
   const [draft, setDraft] = useState<Definition>(() => {
@@ -112,7 +115,7 @@ function EditorPage({ initial }: { initial: Snapshot }) {
   });
   const [nodes, setNodes, onNodesChange] = useNodesState<ObjectNode>([]);
   const [editor, setEditor] = useState<Editor | null>(null),
-    [assistant, setAssistant] = useState(false);
+    [assistant, setAssistant] = useState(!!new URLSearchParams(location.hash.split("?")[1]).get("document"));
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [note, setNote] = useState("");
@@ -288,6 +291,7 @@ function EditorPage({ initial }: { initial: Snapshot }) {
       )}
       {assistant && (
         <Assistant
+          read={read}
           draft={draft}
           version={saved.version}
           close={() => setAssistant(false)}
@@ -514,24 +518,64 @@ function DefinitionForm({
   );
 }
 
+type DraftProposal = {
+  definition: Definition;
+  instruction?: string;
+  first_validation_issue?: string;
+  groundings?: {
+    unit_id: string; kind: "property" | "relation"; object_type: string;
+    subject: string; field: string; value: string | number | boolean; quote: string;
+  }[];
+};
 function Assistant({
+  read,
   draft,
   version,
   close,
   apply,
 }: {
+  read: OpenSource;
   draft: Definition;
   version: number;
   close: () => void;
   apply: (d: Definition) => void;
 }) {
-  const [text, setText] = useState(""),
-    [doc, setDoc] = useState(""),
+  const reference = new URLSearchParams(location.hash.split("?")[1]).get("document") || "";
+  const [text, setText] = useState(
+      reference ? "请从参考资料识别需要管理的对象、属性和有向关系，并给出可发布的建模建议。" : "",
+    ),
+    [doc, setDoc] = useState(reference),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const [proposal, setProposal] = useState<Definition>();
+  const [ground, setGround] = useState(!!reference);
+  const [examples, setExamples] = useState<NonNullable<DraftProposal["groundings"]>>([]);
   const [firstIssue, setFirstIssue] = useState("");
   const docs = useResource<Doc[]>("/documents");
+  useEffect(() => {
+    setProposal(undefined);
+    setFirstIssue("");
+    if (!doc) return;
+    const controller = new AbortController();
+    api<DraftProposal | null>(
+      "/ontology/suggestions/lookup",
+      "POST",
+      { document_id: doc, base_version: version, definition: draft },
+      controller.signal,
+    )
+      .then((saved) => {
+        if (saved && !controller.signal.aborted) {
+          setProposal(saved.definition);
+          setText(saved.instruction || "");
+          setExamples(saved.groundings || []);
+          setFirstIssue(saved.first_validation_issue || "");
+        }
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError((e as Error).message);
+      });
+    return () => controller.abort();
+  }, [doc, version, draft]);
   const changes: string[] = [];
   for (const obj of proposal?.objects || []) {
     const before = draft.objects?.find((o) => o.id === obj.id);
@@ -549,9 +593,7 @@ function Assistant({
       changes.push("业务事件 " + o.name + " · 主体 " + o.event_spec.subject_type_id);
     if (o.lifecycle && JSON.stringify(o.lifecycle) !== JSON.stringify(before?.lifecycle)) {
       changes.push(
-        o.name +
-          " · 状态 " +
-          o.lifecycle.states.map((id) => o.lifecycle?.state_names?.[id] || id).join("、"),
+        o.name + " · 状态 " + o.lifecycle.states.map((id) => o.lifecycle?.state_names?.[id] || id).join("、"),
       );
       for (const t of o.lifecycle.transitions || [])
         changes.push(
@@ -561,9 +603,7 @@ function Assistant({
             " → " +
             t.to_state +
             (t.rule_ids?.length ? " · 规则 " + t.rule_ids.join("、") : "") +
-            (t.required_event_type_ids?.length
-              ? " · 所需事件 " + t.required_event_type_ids.join("、")
-              : ""),
+            (t.required_event_type_ids?.length ? " · 所需事件 " + t.required_event_type_ids.join("、") : ""),
         );
     }
   }
@@ -581,17 +621,15 @@ function Assistant({
           setProposal(undefined);
           setFirstIssue("");
           try {
-            const v = await api<{ definition: Definition; first_validation_issue?: string }>(
-              "/ontology/assist",
-              "POST",
-              {
-                base_version: version,
-                definition: draft,
-                instruction: text,
-                document_id: doc || null,
-              },
-            );
+            const v = await api<DraftProposal>("/ontology/assist", "POST", {
+              base_version: version,
+              definition: draft,
+              instruction: text,
+              document_id: doc || null,
+              ground_in_document: ground && !!doc,
+            });
             setProposal(v.definition);
+            setExamples(v.groundings || []);
             setFirstIssue(v.first_validation_issue || "");
           } catch (e) {
             setError((e as Error).message);
@@ -611,7 +649,7 @@ function Assistant({
         </label>
         <label>
           参考资料
-          <select value={doc} onChange={(e) => setDoc(e.target.value)}>
+          <select disabled={busy} value={doc} onChange={(e) => setDoc(e.target.value)}>
             <option value="">仅使用以上说明</option>
             {(docs.data || [])
               .filter((d) => d.active)
@@ -622,6 +660,12 @@ function Assistant({
               ))}
           </select>
         </label>
+        {doc && (
+          <label className="check">
+            <input type="checkbox" checked={ground} onChange={(e) => setGround(e.target.checked)} />
+            用可逐字核对的原文样例验证新增定义
+          </label>
+        )}
         <button disabled={busy} className="primary">
           {busy ? "正在生成…" : "生成建模建议"}
         </button>
@@ -638,6 +682,30 @@ function Assistant({
               <li key={i}>{c}</li>
             ))}
           </ul>
+          {examples.length > 0 && (
+            <details>
+              <summary>已核对的原文样例（{examples.length}）</summary>
+              {examples.map((g, i) => {
+                const obj = proposal.objects?.find((o) => o.id === g.object_type);
+                const fields = g.kind === "property" ? obj?.properties : proposal.relations;
+                const label = fields?.find((p) => p.id === g.field)?.name || g.field;
+                return (
+                  <div className="inset" key={g.unit_id + i}>
+                    <strong>{g.subject}</strong> · {label} · {typeof g.value === "boolean" ? (g.value ? "是" : "否") : g.value}
+                    <blockquote>{g.quote}</blockquote>
+                    <button type="button" onClick={async () => {
+                      try {
+                        const source = await api<Source>("/sources/" + g.unit_id);
+                        read({revision: source.revision_id, unit: source.id});
+                      } catch (e) {
+                        setError((e as Error).message);
+                      }
+                    }}>查看样例原文</button>
+                  </div>
+                );
+              })}
+            </details>
+          )}
           <details className="model-preview">
             <summary>查看完整定义与判断条件</summary>
             <pre>{JSON.stringify(proposal, null, 2)}</pre>

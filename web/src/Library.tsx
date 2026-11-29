@@ -61,7 +61,7 @@ export function Library({ read }: { read: (ref: Ref) => void }) {
         hidden
         ref={picker}
         type="file"
-        accept=".md,.txt,.docx,.pdf"
+        accept=".md,.txt,.docx,.pdf,.png,.jpg,.jpeg"
         onChange={(e) => void upload(e.target.files)}
       />
       <form
@@ -120,7 +120,7 @@ export function Library({ read }: { read: (ref: Ref) => void }) {
         <section>
           <div className="sectionhead">
             <h2>全部资料 {docs.data && <small>{docs.data.length}</small>}</h2>
-            <small>PDF / DOCX / MD / TXT · 每份最多 24 MiB</small>
+            <small>PDF / DOCX / MD / TXT / PNG / JPEG · 每份最多 24 MiB</small>
           </div>
           {docs.data?.length === 0 && (
             <div className="empty library-empty">
@@ -141,16 +141,22 @@ export function Library({ read }: { read: (ref: Ref) => void }) {
                   {d.active_number && d.active_number !== d.number
                     ? "当前 v" + d.active_number + " · 新版 "
                     : ""}
-                  v{d.number} · <Size value={d.size} /> · {d.passages} 处可读原文 ·{" "}
-                  {statusNames[d.status]}
+                  v{d.number} · <Size value={d.size} /> · {d.passages} 处可读原文 · {statusNames[d.status]}
                 </small>
-                {d.status === "failed" && (
-                  <small className="error">
+                {d.processing.vectors !== undefined && (
+                  <small>
+                    OCR {d.processing.ocr_pages || 0} 页/图 · {d.processing.vectors} 个向量 · {d.fact_count}{" "}
+                    条候选或已采用事实
+                  </small>
+                )}
+                {d.status !== "done" && (
+                  <small className={d.status === "failed" ? "error" : ""}>
                     {d.detail} <a href="#/settings">查看任务</a>
                   </small>
                 )}
               </div>
               <div className="actions">
+                {d.active && <a href={"#/ontology?document=" + encodeURIComponent(d.id)}>从资料构建本体</a>}
                 <button
                   title="上传新版本"
                   aria-label={"为" + d.name + "上传新版本"}
@@ -192,9 +198,7 @@ export function Library({ read }: { read: (ref: Ref) => void }) {
       )}
       {archive && (
         <Dialog title="归档资料" close={() => setArchive(null)}>
-          <p>
-            归档《{archive.name}》会将它移出当前检索，并撤下由该版本支持的当前事实。历史引用仍可打开。
-          </p>
+          <p>归档《{archive.name}》会将它移出当前检索，并撤下由该版本支持的当前事实。历史引用仍可打开。</p>
           <div className="actions">
             <button onClick={() => setArchive(null)}>取消</button>
             <button

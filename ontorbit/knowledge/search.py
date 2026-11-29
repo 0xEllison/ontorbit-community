@@ -5,17 +5,19 @@ import os
 
 import httpx
 
+from ..db import workspace
 from ..errors import DomainError
+from . import vectors
 from .library import read_sources
 
 INDEX = "ontorbit-community-passages-v1"
 
 
-def request(method, route, *, expected=(200,), **kwargs):
+def request(method, route, *, expected=(200,), index_name=INDEX, **kwargs):
     base = os.environ["OPENSEARCH_URL"].rstrip("/")
     try:
         with httpx.Client(timeout=30, trust_env=False) as client:
-            res = client.request(method, base + "/" + INDEX + route, **kwargs)
+            res = client.request(method, base + "/" + index_name + route, **kwargs)
     except httpx.RequestError:
         raise DomainError("search_offline", "暂时无法连接 OpenSearch。", 503) from None
     if res.status_code not in expected:
@@ -75,13 +77,29 @@ def remove(revision):
     if result.get("failures") or result.get("timed_out") or result.get("version_conflicts"):
         raise DomainError("cleanup_failed", "旧版索引清理未完成，可以重试。", 503)
 
+    # The vector model can change between ingest and withdrawal.
+    request(
+        "POST",
+        "/_delete_by_query",
+        index_name=vectors.PREFIX + "*",
+        params={
+            "refresh": "true",
+            "conflicts": "proceed",
+            "allow_no_indices": "true",
+            "ignore_unavailable": "true",
+        },
+        json={"query": {"term": {"version_id": revision}}},
+        expected=(200, 404),
+    )
 
-SOURCE_SQL = """SELECT p.id, p.revision_id, p.page, p.section, p.label, p.sha256,
+
+SOURCE_SQL = """SELECT p.id, p.revision_id, p.page, p.section, p.label, p.sha256, p.body,
                        r.filename, r.number, d.id AS document_id, (d.active=r.id AND NOT d.archived) AS current
                 FROM passages p JOIN revisions r ON p.revision_id=r.id JOIN documents d ON d.id=r.document_id"""
 
 
 def find(db, query, document=None):
+    settings = workspace(db)
     revisions = [
         r["active"]
         for r in db.execute(
@@ -115,6 +133,37 @@ def find(db, query, document=None):
         {**h["_source"], "match": next(iter(h.get("highlight", {}).get("text", [])), "")}
         for h in result["hits"]["hits"]
     ]
+    name = vectors.profile(settings)
+    semantic = []
+    lexical_label = "OpenSearch 全文"
+    if name:
+        ready = [
+            r["id"]
+            for r in db.execute(
+                "SELECT id FROM revisions WHERE id=ANY(%s) AND processing->>'vector_profile'=%s",
+                (revisions, name),
+            )
+        ]
+        try:
+            semantic = vectors.nearest(settings, query, ready)
+        except DomainError:
+            if not hits:
+                raise
+            lexical_label += "（向量检索暂不可用）"
+    ranked, scores = {}, {}
+    for channel, group in ((lexical_label, hits), ("OpenSearch 向量", semantic)):
+        seen = set()
+        for rank, item in enumerate(group, 1):
+            key = item["unit_id"]
+            if key in seen:
+                continue
+            seen.add(key)
+            hit = ranked.setdefault(key, {**item, "channels": []})
+            hit["channels"].append(channel)
+            if "start" in item:
+                hit.update(start=item["start"], end=item["end"])
+            scores[key] = scores.get(key, 0) + 1 / (60 + rank)
+    hits = [ranked[k] for k in sorted(ranked, key=scores.get, reverse=True)[:20]]
     if not hits:
         return []
     rows = db.execute(
@@ -126,13 +175,14 @@ def find(db, query, document=None):
     for hit in hits:
         row = by_id.get(hit["unit_id"])
         if row and row["sha256"] == hit["sha256"]:
-            row["excerpt"] = hit["match"]
+            row["excerpt"] = hit.get("match", "")
+            row["channel"] = "、".join(hit["channels"])
             selected.append(row)
     for row in read_sources(selected):
         if not row["excerpt"] or row["excerpt"] not in row["body"]:
-            row["excerpt"] = row["body"][:1500]
-        row["channel"] = "OpenSearch 全文"
-    return selected
+            hit = ranked[row["id"]]
+            row["excerpt"] = row["body"][hit.get("start", 0) : hit.get("end", 1500)]
+    return vectors.rerank(settings, query, selected)
 
 
 def source(db, unit_id):

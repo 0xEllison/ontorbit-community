@@ -23,7 +23,7 @@ def read_chapters(db, settings, question, hits):
     catalog, ranges = [], {}
     for doc in docs:
         rev = doc["revision"]
-        tree = reader(rev).get_document_structure(rev)
+        tree = reader(rev).ranges
         if tree is None:
             raise DomainError("directory_missing", "当前版本的 PageIndex 目录不可读。", 503)
         for n, node in enumerate(nodes(tree)):
@@ -31,7 +31,14 @@ def read_chapters(db, settings, question, hits):
                 break
             key = "N" + str(len(ranges) + 1)
             ranges[key] = (rev, node["start_index"], node["end_index"])
-            catalog.append({"key": key, "file": doc["filename"], "chapter": node["title"][:130]})
+            catalog.append(
+                {
+                    "key": key,
+                    "file": doc["filename"],
+                    "chapter": node["title"][:130],
+                    "summary": node.get("summary", "")[:300],
+                }
+            )
     if not catalog:
         return []
     reply = complete(
@@ -40,6 +47,7 @@ def read_chapters(db, settings, question, hits):
         '选一至三个确实相关的目录 key。没有相关章节时返回 {"nodes":[]}。',
         {"directory": catalog, "question": question},
         collection="nodes",
+        stage="pageindex_read",
     )
     keys = reply.get("nodes")
     if not isinstance(keys, list) or any(not isinstance(k, str) or k not in ranges for k in keys):
@@ -50,8 +58,8 @@ def read_chapters(db, settings, question, hits):
         for row in db.execute(
             SOURCE_SQL
             + """ WHERE r.id=%s AND d.active=r.id AND NOT d.archived
-                       AND p.page BETWEEN %s AND %s ORDER BY p.page LIMIT 5""",
-            (rev, start, end),
+                       AND p.page BETWEEN %s AND %s ORDER BY coalesce(array_position(%s::text[],p.id),1000),p.page LIMIT 8""",
+            (rev, start, end, [row["id"] for row in hits]),
         ):
             row["channel"] = "PageIndex 目录"
             selected[row["id"]] = row

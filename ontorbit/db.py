@@ -40,11 +40,11 @@ def current_model(db):
     ).fetchone()
 
 
-def queue(db, revision_id, kind, version=0):
+def queue(db, revision_id, kind, version=0, trigger=""):
     db.execute(
-        """INSERT INTO jobs(revision_id,kind,version) VALUES (%s,%s,%s)
+        """INSERT INTO jobs(revision_id,kind,version,trigger_kind) VALUES (%s,%s,%s,%s)
                   ON CONFLICT(revision_id,kind,version) DO UPDATE SET
                     rerun=(jobs.status='running'),status=CASE WHEN jobs.status='running' THEN 'running' ELSE 'queued' END,
-                    detail='',updated_at=now() WHERE jobs.status<>'queued'""",
-        (revision_id, kind, version),
+                    detail='',updated_at=now(),trigger_kind=EXCLUDED.trigger_kind""",
+        (revision_id, kind, version, trigger),
     )
