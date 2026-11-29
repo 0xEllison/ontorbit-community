@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 32 32" role="img" aria-label="Ontorbit">
+  <title>Ontorbit</title>
+  <g fill="none">
+    <path d="M4 6h24v6H19v15h-6V12H4z" fill="#2563eb"/>
+    <path d="M23 18h5v5h-5z" fill="#75a7ff"/>
+  </g>
+</svg>

@@ -1,0 +1,134 @@
+name: ontorbit-community
+services:
+  keys:
+    image: postgres:16-alpine
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for service in neo4j s3; do
+          if [ ! -s "/keys/$$service" ]; then
+            umask 077
+            od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "/keys/$$service.tmp"
+            chmod 0444 "/keys/$$service.tmp"
+            mv "/keys/$$service.tmp" "/keys/$$service"
+          fi
+        done
+    volumes:
+      - backend_keys:/keys
+  neo4j:
+    image: neo4j:5.26-community@sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed
+    entrypoint: ["tini", "-g", "--", "/bin/bash", "-ec"]
+    command: ['export NEO4J_AUTH="neo4j/$$(cat /keys/neo4j)"; exec /startup/docker-entrypoint.sh neo4j']
+    environment:
+      NEO4J_server_memory_heap_initial__size: 128m
+      NEO4J_server_memory_heap_max__size: 256m
+      NEO4J_server_memory_pagecache_size: 96m
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+    volumes:
+      - backend_keys:/keys:ro
+      - graph_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:7474/"]
+      interval: 8s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+  s3:
+    image: chrislusf/seaweedfs:4.39@sha256:c7d6c721b30ae711db766bbbfd40192776e263d4e51e22f57baef7bef93c12c6
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export AWS_ACCESS_KEY_ID=ontorbit AWS_SECRET_ACCESS_KEY="$$(cat /keys/s3)"
+        exec weed mini -dir=/data -ip=s3 -ip.bind=0.0.0.0 -s3.port=8333 -bucket=ontorbit -admin.ui=false -master.volumeSizeLimitMB=256
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+    volumes:
+      - backend_keys:/keys:ro
+      - object_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:9333/cluster/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:${ONTORBIT_PORT:-4188}:8080"
+    environment:
+      DATABASE_URL: "dbname=ontorbit user=ontorbit host=/var/run/postgresql"
+      OPENSEARCH_URL: http://opensearch:9200
+      DATA_DIR: /data
+      NEO4J_URI: bolt://neo4j:7687
+      S3_ENDPOINT: ${ONTORBIT_S3_ENDPOINT:-http://s3:8333}
+      S3_BUCKET: ${ONTORBIT_S3_BUCKET:-ontorbit}
+      S3_REGION: ${ONTORBIT_S3_REGION:-us-east-1}
+      S3_ACCESS_KEY: ${ONTORBIT_S3_ACCESS_KEY:-}
+      S3_SECRET_KEY: ${ONTORBIT_S3_SECRET_KEY:-}
+    volumes:
+      - app_data:/data
+      - backend_keys:/keys:ro
+      - pg_socket:/var/run/postgresql
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      s3:
+        condition: service_healthy
+        required: false
+      postgres:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    restart: unless-stopped
+  postgres:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "listen_addresses="]
+    environment:
+      POSTGRES_USER: ontorbit
+      POSTGRES_DB: ontorbit
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - pg_socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-U", "ontorbit", "-d", "ontorbit"]
+      interval: 4s
+      timeout: 3s
+      retries: 25
+    restart: unless-stopped
+  opensearch:
+    image: opensearchproject/opensearch:3.8.0@sha256:bcc1797519726ceb6d651d4a3e60b7c30da91793914a8dfe75fd441d4f641509
+    environment:
+      discovery.type: single-node
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_SECURITY_PLUGIN: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+    volumes:
+      - search_data:/usr/share/opensearch/data
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+    restart: unless-stopped
+volumes:
+  backend_keys:
+  graph_data:
+  object_data:
+  pg_data:
+  pg_socket:
+  app_data:
+  search_data:

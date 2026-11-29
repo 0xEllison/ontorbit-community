@@ -1,0 +1,14 @@
+fastapi==0.141.1
+uvicorn==0.52.4
+psycopg[binary]>=3.2,<4
+pydantic==2.13.5
+python-multipart>=0.0.20,<1
+httpx==0.28.1
+lxml>=5.3,<7
+markdown-it-py>=4.2,<5
+pypdfium2==5.13.0
+pypdf==6.19.0
+cryptography>=45,<51
+boto3>=1.35,<2
+neo4j>=5.26,<6
+pageindex @ https://codeload.github.com/VectifyAI/PageIndex/tar.gz/ae169566b3148792776531d987f543edcad92321#sha256=ea2822b3bee047e198d2f91482824d9a26389aa7a2667ad53bc64df395ae6a7b
